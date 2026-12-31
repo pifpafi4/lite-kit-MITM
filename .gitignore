@@ -10,3 +10,7 @@ certs/*.bak*
 lite-kit-diag-*.zip
 lite-kit-diag-*.tgz
 .diag-*/
+
+# раскладка firmware/<platform>/: zip и manifest.json ставятся install-firmware.*
+firmware/*/*.zip
+firmware/*/manifest.json
