@@ -5,7 +5,7 @@ import struct
 import sys
 
 
-def query(server, name, qtype=1, timeout=3.0):
+def query(server, name, qtype=1, timeout=3.0, port=53):
     q = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
     for part in name.rstrip(".").split("."):
         q += bytes([len(part)]) + part.encode()
@@ -13,7 +13,7 @@ def query(server, name, qtype=1, timeout=3.0):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(timeout)
     try:
-        s.sendto(q, (server, 53))
+        s.sendto(q, (server, port))
         data, _ = s.recvfrom(2048)
     finally:
         s.close()

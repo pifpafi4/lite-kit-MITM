@@ -27,8 +27,13 @@ for c in /opt/homebrew/sbin/dnsmasq /usr/local/sbin/dnsmasq /usr/sbin/dnsmasq; d
     [ -n "$DNSMASQ" ] && break
     [ -x "$c" ] && DNSMASQ="$c"
 done
-[ -n "$DNSMASQ" ] && [ -x "$DNSMASQ" ] || {
-    echo "[!] dnsmasq не найден: apt install dnsmasq | pacman -S dnsmasq | brew install dnsmasq"; exit 1; }
+# dnsmasq необязателен: без него поднимаем встроенный DNS сервера (--dns)
+if [ -n "$DNSMASQ" ] && [ -x "$DNSMASQ" ]; then
+    USE_DNSMASQ=1
+else
+    USE_DNSMASQ=0
+    echo "[*] dnsmasq не найден — включаю встроенный DNS сервера (как на Windows)"
+fi
 
 mkdir -p "$BASE/run" "$BASE/log"
 
@@ -37,12 +42,14 @@ mkdir -p "$BASE/run" "$BASE/log"
 [ -f "$BASE/run/server.pid" ] && kill -9 "$(cat "$BASE/run/server.pid")" 2>/dev/null
 sleep 1
 
-# --- конфиг DNS ---
-sed -e "s|__MACIP__|$IP|g" -e "s|__LOGDIR__|$BASE/log|g" -e "s|__RUNDIR__|$BASE/run|g" \
-    "$BASE/config/dnsmasq.conf.tpl" > "$BASE/run/dnsmasq.conf"
-"$DNSMASQ" --test -C "$BASE/run/dnsmasq.conf" || { echo "[!] конфиг dnsmasq битый"; exit 1; }
-"$DNSMASQ" --conf-file="$BASE/run/dnsmasq.conf"
-sleep 1
+# --- конфиг DNS (dnsmasq) ---
+if [ "$USE_DNSMASQ" = 1 ]; then
+    sed -e "s|__MACIP__|$IP|g" -e "s|__LOGDIR__|$BASE/log|g" -e "s|__RUNDIR__|$BASE/run|g" \
+        "$BASE/config/dnsmasq.conf.tpl" > "$BASE/run/dnsmasq.conf"
+    "$DNSMASQ" --test -C "$BASE/run/dnsmasq.conf" || { echo "[!] конфиг dnsmasq битый"; exit 1; }
+    "$DNSMASQ" --conf-file="$BASE/run/dnsmasq.conf"
+    sleep 1
+fi
 
 # --- какой питон брать: нужен OpenSSL >= 1.1.1 (TLS 1.3) ---
 PYBIN=""
@@ -63,6 +70,9 @@ export LOCAL_IP="${LOCAL_IP:-$IP}"
 # включить откат/раздачу прошивки из firmware/: touch run/downgrade
 ARGS=""
 [ -f "$BASE/run/downgrade" ] && ARGS="--downgrade"
+if [ "$USE_DNSMASQ" != 1 ]; then
+    ARGS="$ARGS --dns"          # встроенный DNS вместо dnsmasq
+fi
 ( cd "$BASE" && "$PYBIN" scripts/equasar_server.py $ARGS >> "$BASE/log/server.log" 2>&1 & echo $! > "$BASE/run/server.pid" )
 sleep 2
 
@@ -72,6 +82,7 @@ echo "  адрес машины   : $IP"
 echo "  DNS            : quasar.yandex.net / .ru / scbh.yandex.net -> $IP"
 echo "  сервер         : 80 и 443 (серты eMudhra)"
 echo "  режим          : $(if [ -f "$BASE/run/no_downgrade" ]; then echo "обновления выключены (run/no_downgrade)"; elif find "$BASE/firmware" -name '*.zip' -print -quit | grep -q .; then echo "ADB + авто-прошивка (если версия не совпадает)"; else echo "ADB, обновления выключены (нет прошивки)"; fi)"
+echo "  DNS-движок     : $(if [ "$USE_DNSMASQ" = 1 ]; then echo dnsmasq; else echo "встроенный в сервер"; fi)"
 FW="$(find "$BASE/firmware" -name '*.zip' 2>/dev/null | head -1)"
 if [ -n "$FW" ]; then
     echo "  прошивка       : $(basename "$(dirname "$FW")")/$(basename "$FW") ($(wc -c <"$FW" | tr -d ' ') б)"

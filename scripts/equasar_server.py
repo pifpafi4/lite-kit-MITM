@@ -16,6 +16,7 @@ import argparse
 import socket
 import http.client
 import json
+import struct
 import time
 import urllib.request
 import urllib.parse
@@ -119,6 +120,15 @@ def _guess_platform(name):
     return "yandexstation"
 
 
+# старые имена платформ: так представляется factory-образ из recovery у Лайт 1
+PLATFORM_ALIASES = {"micro": "yandexmicro"}
+
+
+def canon_platform(platform):
+    p = (platform or "").strip().lower()
+    return PLATFORM_ALIASES.get(p, p)
+
+
 CATALOG_URL = os.environ.get(
     "CATALOG_URL",
     "https://github.com/Marker284/yse-firmware/releases/download/pool-2026/index.json",
@@ -214,7 +224,7 @@ def fw_manifest(platform):
     if not platform:
         return None
     import glob
-    d = os.path.join(BASE_DIR, "firmware", platform)
+    d = os.path.join(BASE_DIR, "firmware", canon_platform(platform))
     meta = {}
     try:
         meta = json.load(open(os.path.join(d, "manifest.json"), encoding="utf-8"))
@@ -526,7 +536,9 @@ def _masked_json(payload):
 
 CACHE_DIR = os.path.join(BASE_DIR, "log", "cache")
 LOG_DIR = os.path.join(BASE_DIR, "log")
+EVENT_LOG = os.path.join(LOG_DIR, "events.log")
 _LOG_LOCK = threading.Lock()
+_EVT_LOCK = threading.Lock()
 
 
 _last_log = {}
@@ -562,6 +574,22 @@ def log_dns(msg):
     _log_to("dns.log", msg)
 
 
+def log_event(kind, **data):
+    """Структурированное событие для unlock.py: одна JSON-строка в log/events.log.
+
+    В отличие от log_* не дедуплицируется — unlock.py считает sync/OTA по числу событий.
+    """
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        rec = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "event": kind}
+        rec.update({k: v for k, v in data.items() if v is not None})
+        with _EVT_LOCK:
+            with open(EVENT_LOG, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except (OSError, TypeError, ValueError):
+        pass
+
+
 def _dns_name(qname):
     """Имя из DNS-запроса для лога (idna-кодек не принимает errors=...)."""
     try:
@@ -573,6 +601,30 @@ def _dns_name(qname):
 def _cache_file(path_qs):
     import hashlib
     return os.path.join(CACHE_DIR, hashlib.sha1(path_qs.encode()).hexdigest() + ".cache")
+
+
+_OTA_PROGRESS = {}
+
+
+def _ota_progress(client, path_key, start, end, size):
+    """True, когда клиенту отданы и байт 0, и последний байт файла.
+
+    Колонка может качать не одним запросом, а кусками (Range) — по одному запросу
+    завершение не видно. Повтор последнего куска событие не дублирует;
+    новое скачивание с нуля — считает заново.
+    """
+    st = _OTA_PROGRESS.setdefault((client, path_key), {"head": False, "tail": False, "done": False})
+    if start == 0:
+        if st["done"]:
+            st.update(head=True, tail=False, done=False)
+        else:
+            st["head"] = True
+    if end == size - 1:
+        st["tail"] = True
+    if st["head"] and st["tail"] and not st["done"]:
+        st["done"] = True
+        return True
+    return False
 
 
 class EquasarHandler(http.server.BaseHTTPRequestHandler):
@@ -659,9 +711,22 @@ class EquasarHandler(http.server.BaseHTTPRequestHandler):
         """platform= из query (yandexstation_2, yandexmini, …) или пусто."""
         try:
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            return (q.get("platform") or [""])[0]
+            return canon_platform((q.get("platform") or [""])[0])
         except Exception:
             return ""
+
+    def _event(self, kind, **data):
+        """Событие для unlock.py: platform/version из query и IP колонки — по умолчанию."""
+        try:
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            platform = canon_platform((q.get("platform") or q.get("device_type") or [""])[0])
+            version = (q.get("version") or [""])[0]
+        except Exception:
+            platform = version = ""
+        data.setdefault("platform", platform or None)
+        data.setdefault("version", version or None)
+        data.setdefault("client", self.client_address[0])
+        log_event(kind, **data)
 
     def _log_sync_request(self):
         """Что именно спросила колонка: путь, заголовки, тело (секреты маскируются)."""
@@ -724,6 +789,7 @@ class EquasarHandler(http.server.BaseHTTPRequestHandler):
         _what = {"sync": "sync + adbd:true", "register": "allvalid", "ok": "ok"}.get(kind, "ok")
         print(f"  >>> [FALLBACK] {why} — отдаю локально 200 ({_what}) <<<")
         if kind == "sync":
+            self._event("sync", source="template", reason=why)
             self._log_payload("SYNC→", payload, "локальный шаблон (fallback)")
 
     def _upstream(self, host, ip, body, hdrs):
@@ -837,6 +903,7 @@ class EquasarHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(_p)
             print("  >>> [SUCCESS] Колонке отправлена команда активации ADB (локальный режим) <<<")
             log_local(f"SYNC (SYNC_LOCAL=1) {self.path}")
+            self._event("sync", source="local")
             self._log_payload("SYNC→", _p, "локальный шаблон")
             return
             
@@ -850,7 +917,7 @@ class EquasarHandler(http.server.BaseHTTPRequestHandler):
                 import urllib.parse as _u
                 q = _u.parse_qs(_u.urlparse(self.path).query)
                 cur = (q.get("version") or [""])[0]
-                plat = (q.get("platform") or q.get("device_type") or [""])[0]
+                plat = canon_platform((q.get("platform") or q.get("device_type") or [""])[0])
             except Exception:
                 pass
             fw = fw_manifest(plat) if plat else None
@@ -869,17 +936,24 @@ class EquasarHandler(http.server.BaseHTTPRequestHandler):
                 if not plat or plat == legacy_plat:
                     fw = {"path": OTA_FILE, "name": os.path.basename(OTA_FILE),
                           "version": OTA_VERSION, "platform": legacy_plat}
+            if plat and not fw:
+                # для платформы колонки прошивки нет; подготовлена другая модель — сигнал unlock.py докачать
+                prepared = ota_platform()
+                if prepared and prepared != plat:
+                    self._event("ota_mismatch", speaker=plat, firmware=prepared)
             if plat and fw and plat != (fw.get("platform") or plat):
                 print(f"  >>> [OTA] платформа колонки {plat} != прошивки {fw.get('platform')} — прошивку не даю <<<")
+                self._event("ota_mismatch", speaker=plat, firmware=fw.get("platform"))
                 fw = None
             _ver = (fw or {}).get("version", OTA_VERSION)
-            already = bool(cur) and (cur.startswith(_ver) or _ver.startswith(cur))
+            already = bool(fw) and bool(cur) and (cur.startswith(_ver) or _ver.startswith(cur))
             if fw and not no_downgrade() and not already:
                 # авто: в firmware/ лежит другая версия -> предлагаем её (единственный локальный ответ)
                 payload = _downgrade_payload(fw)
                 print(f"  >>> [OTA-AUTO] у колонки {cur or '?'}, у нас {_ver} — "
                       f"отдаю манифест прошивки <<<")
                 log_local(f"OTA-AUTO {self.path} -> манифест {_ver} ({fw.get('platform')})")
+                self._event("ota_manifest", platform=fw.get("platform"), version=_ver, current=cur)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(payload)))
@@ -890,6 +964,7 @@ class EquasarHandler(http.server.BaseHTTPRequestHandler):
             payload = NO_UPDATE_PAYLOAD
             print("  >>> [OTA] прошивки нет для этой модели — hasUpdate:false <<<")
             log_local(f"OTA {self.path} -> hasUpdate:false")
+            self._event("ota_none", version=cur, up_to_date=already, blocked=no_downgrade())
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
@@ -984,6 +1059,9 @@ class EquasarHandler(http.server.BaseHTTPRequestHandler):
             print("  >>> [OTA] файл отдан ПОЛНОСТЬЮ (%d б) <<<" % size)
         print(f"  >>> [OTA] отдано {length}б (bytes {start}-{end}/{size}) <<<")
         log_local(f"OTA {self.path} -> {code} {length}b")
+        if _ota_progress(self.client_address[0], self.path.split("?")[0], start, end, size):
+            self._event("ota_file", platform=os.path.basename(os.path.dirname(path)),
+                        name=os.path.basename(path), size=size)
         sys.stdout.flush()
         return True
 
@@ -1026,6 +1104,7 @@ class EquasarHandler(http.server.BaseHTTPRequestHandler):
                     self._send_json(payload)
                     print(f"  >>> [SYNC-REAL] ответ Яндекса + adbd ({len(data)}b) <<<")
                     log_local(f"SYNC adbd-инъекция {self.path} ({len(payload)}b)")
+                    self._event("sync", source="yandex")
                     self._log_payload("SYNC-REAL→", payload, "настоящий ответ Яндекса")
                     return
                 print("  !!! [SYNC-REAL] 200, но не JSON — беру локальный шаблон")
@@ -1151,6 +1230,10 @@ def local_ips():
     primary = _local_ip()
     if primary and primary not in ips:
         ips.insert(0, primary)
+    # LOCAL_IP задан явно — он главнее автодетекта (VPN/fake-IP могут оказаться первыми)
+    if LOCAL_IP and LOCAL_IP in ips and ips[0] != LOCAL_IP:
+        ips.remove(LOCAL_IP)
+        ips.insert(0, LOCAL_IP)
     return ips or [LOCAL_IP]
 DNS_UPSTREAMS = [("1.1.1.1", 53), ("8.8.8.8", 53), ("77.88.8.8", 53)]
 
@@ -1300,8 +1383,163 @@ def _dns_tcp_conn(conn):
             pass
 
 
+_CLOCK_GRACE_UNTIL = 0.0      # до этого момента рукопожатия «поддерживаем»: у колонки, похоже, сбиты часы
+CLOCK_HOLD_SEC = 5.0
+CLOCK_GRACE_SEC = 120.0
+
+
 class ReusableServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
+
+    def get_request(self):
+        global _CLOCK_GRACE_UNTIL
+        s = self.socket
+        if not isinstance(s, ssl.SSLSocket):
+            return s.accept()
+        # SSLSocket.accept() делает рукопожатие внутри accept() и при ошибке теряет адрес клиента,
+        # а socketserver глотает OSError молча. Принимаем TCP сами — чтобы увидеть, КТО и ПОЧЕМУ
+        # не прошёл TLS (типичный случай — «unknown ca»: прошивка не принимает серт).
+        conn, addr = socket.socket.accept(s)
+        hello = _peek_client_hello(conn)
+        conn.settimeout(20)       # после подсмотра оставалось 2 с — медленный клиент не успевал закончить
+        hold = min(_CLOCK_GRACE_UNTIL - time.time(), CLOCK_HOLD_SEC)
+        if hold > 0 and addr[0] not in (LOCAL_IP, BIND_IP):
+            time.sleep(hold)      # даём часам колонки догнать: серт «ещё не действует», если время сбито
+        try:
+            return s.context.wrap_socket(conn, server_side=True), addr
+        except (ssl.SSLError, OSError) as e:
+            # собственные self-check'и (unlock/port_open подключаются и закрывают) не логируем
+            if addr[0] not in (LOCAL_IP, BIND_IP):
+                why = getattr(e, "reason", None) or repr(e)
+                print(f"  !!! [TLS] рукопожатие с {addr[0]}:{addr[1]} не удалось: {why} <<<")
+                log_local(f"TLS-FAIL {addr[0]}: {why} | {describe_client_hello(hello)}")
+                log_event("tls_fail", client=addr[0], reason=why, hello=describe_client_hello(hello))
+                if "BAD_CERTIFICATE" in str(why).upper():
+                    # OpenSSL шлёт bad_certificate и на «сертификат ещё не действует»: у только что
+                    # сброшенной колонки часы сбиты, серт стенда (действует с 20.10.2026) «из будущего»
+                    _CLOCK_GRACE_UNTIL = time.time() + CLOCK_GRACE_SEC
+                    log_local(f"CLOCK-GRACE: клиент {addr[0]} прислал bad_certificate — скорее всего, "
+                              f"часы; следующие рукопожатия держу по {CLOCK_HOLD_SEC:.0f} с")
+            try:
+                conn.close()
+            except OSError:
+                pass
+            raise
+
+
+def _peek_client_hello(conn):
+    """Прочитать (не потребляя) начало ClientHello — чтобы понять TLS-стек клиента при отказе."""
+    try:
+        conn.settimeout(2)
+        return conn.recv(8192, socket.MSG_PEEK)
+    except OSError:
+        return b""
+
+
+def parse_client_hello(data):
+    """Разбор TLS ClientHello из первых байт TCP: {version, sni, versions, ciphers, groups, sigalgs, alpn}.
+    Чистая функция; на чём угодно, кроме ClientHello, возвращает пустой словарь."""
+    out = {}
+    try:
+        # запись TLS: type(1)=0x16 handshake, version(2), length(2); затем handshake: type(1)=1 ClientHello
+        if len(data) < 5 or data[0] != 0x16 or data[1:3] not in (b"\x03\x01", b"\x03\x02", b"\x03\x03", b"\x03\x04"):
+            return out
+        rec_len = int.from_bytes(data[3:5], "big")
+        body = data[5:5 + rec_len]
+        if len(body) < 4 or body[0] != 1:
+            return out
+        hs_len = int.from_bytes(body[1:4], "big")
+        b = body[4:4 + hs_len]
+        if len(b) < 35:
+            return out
+        out["version"] = _tls_version(b[0:2])
+        i = 34
+        i, sid = _u8_vec(b, i)
+        i, ciphers = _u16_vec(b, i)
+        out["ciphers"] = len(ciphers) // 2
+        i, comp = _u8_vec(b, i)
+        out["groups"] = out["sigalgs"] = out["alpn"] = None
+        if i + 2 <= len(b):
+            ext_total = int.from_bytes(b[i:i + 2], "big")
+            i += 2
+            end = min(i + ext_total, len(b))
+            while i + 4 <= end:
+                etype, elen = struct.unpack("!HH", b[i:i + 4])
+                val = b[i + 4:i + 4 + elen]
+                i += 4 + elen
+                if etype == 0 and len(val) >= 5:               # server_name: первый name (уже punycode)
+                    out["sni"] = val[5:5 + int.from_bytes(val[3:5], "big")].decode("ascii", "replace")
+                elif etype == 10:                               # supported_groups
+                    out["groups"] = _names(_u16_vec(val, 2)[1], _GROUPS)
+                elif etype in (13, 50):                         # signature_algorithms (и _cert)
+                    out["sigalgs"] = _names(_u16_vec(val, 2)[1], _SIGALGS) or out["sigalgs"]
+                elif etype == 43 and len(val) >= 3:             # supported_versions: len(1) + версии по 2
+                    n = val[0]
+                    out["versions"] = [_tls_version(val[1 + k:3 + k]) for k in range(0, n - 1, 2)]
+                elif etype == 16:                               # ALPN: длина списка(2) + [len(1) имя]…
+                    out["alpn"] = _alpn(val[2:])
+    except Exception:
+        pass
+    return out
+
+
+def _u8_vec(b, i):
+    n = b[i]
+    return i + 1 + n, b[i + 1:i + 1 + n]
+
+
+def _u16_vec(b, i):
+    n = int.from_bytes(b[i:i + 2], "big")
+    return i + 2 + n, b[i + 2:i + 2 + n]
+
+
+def _names(b, table):
+    if not b:
+        return None
+    return [table.get(int.from_bytes(b[k:k + 2], "big"), hex(int.from_bytes(b[k:k + 2], "big")))
+            for k in range(0, len(b) - 1, 2)]
+
+
+def _alpn(val):
+    names, i = [], 0
+    try:
+        while i < len(val):
+            n = val[i]
+            names.append(val[i + 1:i + 1 + n].decode("ascii", "replace"))
+            i += 1 + n
+    except IndexError:
+        pass
+    return names or None
+
+
+def _tls_version(b):
+    return {b"\x03\x01": "TLS1.0", b"\x03\x02": "TLS1.1", b"\x03\x03": "TLS1.2", b"\x03\x04": "TLS1.3",
+            b"\xfe\xfd": "DTLS1.2", b"\xfe\xfc": "DTLS1.3"}.get(b, "0x" + b.hex())
+
+
+_GROUPS = {0x0017: "secp256r1", 0x0018: "secp384r1", 0x0019: "secp521r1", 0x001D: "x25519", 0x001E: "x448",
+           0x0100: "ffdhe2048", 0x0101: "ffdhe3072", 0x0102: "ffdhe4096", 0x0103: "ffdhe6144", 0x0104: "ffdhe8192",
+           0x11EC: "sm2", 0x001A: "brainpoolP256r1", 0x001B: "brainpoolP384r1",
+           0x4588: "SecP256r1MLKEM768", 0x6399: "X25519MLKEM768", 0x2F9C: "X25519Kyber768"}
+_SIGALGS = {0x0201: "rsa_pkcs1_sha1", 0x0301: "ecdsa_sha1", 0x0203: "rsa_pkcs1_sha224", 0x0401: "rsa_pkcs1_sha256",
+            0x0501: "rsa_pkcs1_sha384", 0x0601: "rsa_pkcs1_sha512",
+            0x0403: "ecdsa_secp256r1_sha256", 0x0503: "ecdsa_secp384r1_sha384", 0x0603: "ecdsa_secp521r1_sha512",
+            0x0804: "rsa_pss_rsae_sha256", 0x0805: "rsa_pss_rsae_sha384", 0x0806: "rsa_pss_rsae_sha512",
+            0x0809: "rsa_pss_pss_sha256", 0x080A: "ed25519", 0x080B: "ed448",
+            0x0807: "rsa_pss_pss_sha384", 0x0808: "rsa_pss_pss_sha512", 0x0303: "ecdsa_sha224",
+            0x080C: "rsa_pkcs1_sha3_256", 0x080D: "rsa_pkcs1_sha3_384", 0x080E: "rsa_pkcs1_sha3_512",
+            0x0904: "mldsa44", 0x0905: "mldsa65", 0x0906: "mldsa87"}
+
+
+def describe_client_hello(hello):
+    """Одна строка с TLS-профилем клиента — по ней видно, умеет ли он проверять ECDSA-цепочки."""
+    if not hello:
+        return "hello: не прочитан"
+    h = parse_client_hello(hello)
+    if not h:
+        return "hello: не разобран"
+    return (f"hello: sni={h.get('sni')} версии={h.get('versions') or h.get('version')} "
+            f"шифров={h.get('ciphers')} группы={h.get('groups')} подписи={h.get('sigalgs')} alpn={h.get('alpn')}")
 
 def run_http(port=80):
     try:
@@ -1363,7 +1601,7 @@ def main():
     # создаём файлы логов сразу, чтобы они были даже без активности
     try:
         os.makedirs(LOG_DIR, exist_ok=True)
-        for _n in ("yandex.log", "local.log", "dns.log"):
+        for _n in ("yandex.log", "local.log", "dns.log", "events.log"):
             open(os.path.join(LOG_DIR, _n), "a", encoding="utf-8").close()
     except OSError as e:
         print(f"[!] не смог создать логи в {LOG_DIR}: {e}")

@@ -69,6 +69,10 @@ es.RETRY_ATTEMPTS = 1
 es.RETRY_DELAY = 0
 es.CACHE_DIR = tempfile.mkdtemp(prefix="eqcache-")
 es.SYNC_DUMP = os.path.join(es.CACHE_DIR, "sync_real.json")
+# тесты не должны зависеть от того, что лежит у пользователя в firmware/ (после install-firmware
+# там настоящий zip на 66 МБ, и «фейковые» проверки получают его вместо своих файлов)
+_real_base = es.BASE_DIR
+es.BASE_DIR = tempfile.mkdtemp(prefix="eqbase-")
 
 srv = es.ReusableServer(("127.0.0.1", 0), es.EquasarHandler)
 PORT = srv.server_address[1]
@@ -471,5 +475,6 @@ c.close()
 shutil.rmtree(_ota_dir, ignore_errors=True)
 shutil.rmtree(es.CACHE_DIR, ignore_errors=True)
 
+es.BASE_DIR = _real_base
 print("\nИТОГО:", "ВСЁ ЗЕЛЁНОЕ" if not FAILS else "ПАДЕНИЯ: " + ", ".join(FAILS))
 sys.exit(0 if not FAILS else 1)

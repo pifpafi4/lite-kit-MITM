@@ -334,6 +334,15 @@ PY
     echo "== флаги run/:"
     ls -la run 2>/dev/null || echo "(пусто)"
     echo
+    echo "== unlock/MITM:"
+    pgrep -fl 'unlock.py' 2>/dev/null || echo "(unlock.py не запущен)"
+    if [ -f log/events.log ]; then
+        echo "-- последние 20 событий стенда (log/events.log):"
+        tail -n 20 log/events.log | mask
+    else
+        echo "(log/events.log нет — стенд не писал события)"
+    fi
+    echo
     echo "== git:"
     git rev-parse --short HEAD 2>&1
     git log -3 --oneline 2>&1
@@ -383,7 +392,7 @@ done
     echo "advice.txt    — что делать, если колонка не получила IP (нет интернета)"
     echo "probe/        — ответы самого стенда: generate_204, check_updates, sync"
     echo "firmware.txt  — что лежит в firmware/: размер, zip-магия, crc32, sha256"
-    echo "tree.txt      — структура папки, флаги run/, состояние git"
+    echo "tree.txt      — структура папки, флаги run/, unlock/MITM, события, состояние git"
     echo "config.txt    — config/ и переменные (токены замаскированы)"
     echo "certs.txt     — срок/издатель сертификатов"
     echo "logs/         — последние 5000 строк yandex/local/dns/server (замаскированы)"
