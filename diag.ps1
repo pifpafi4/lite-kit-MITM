@@ -1,4 +1,4 @@
-# diag.ps1 - "если что-то пошло не так": задаёт вопросы, собирает логи, DNS,
+﻿# diag.ps1 - "если что-то пошло не так": задаёт вопросы, собирает логи, DNS,
 # состояние стенда, прошивку, дерево и окружение в ОДИН zip в корне репозитория.
 #
 #   .\diag.ps1                 спросить, что случилось, и собрать
@@ -75,6 +75,8 @@ Save-Text "$Work\answers.txt" @(
 # ---------------------------------------------------------------- система
 $py = (Get-Command python -ErrorAction SilentlyContinue).Source
 $os = (Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue).Caption
+$npcap = Get-Item "$env:SystemRoot\System32\Npcap\wpcap.dll" -ErrorAction SilentlyContinue
+if (-not $npcap) { $npcap = Get-Item "$env:SystemRoot\System32\wpcap.dll" -ErrorAction SilentlyContinue }
 Save-Text "$Work\system.txt" @(
     "== дата: $(Get-Date)",
     "== hostname: $env:COMPUTERNAME",
@@ -83,6 +85,7 @@ Save-Text "$Work\system.txt" @(
     "== версия: $([Environment]::OSVersion.VersionString)",
     "== powershell: $($PSVersionTable.PSVersion)",
     "== python: $(if ($py) { $py } else { 'не найден' })",
+    "== Npcap (L2 для MITM): $(if ($npcap) { "$($npcap.FullName), версия $($npcap.VersionInfo.FileVersion)" } else { 'не найден - unlock с MITM не заработает (https://npcap.com/)' })",
     "== права администратора: $(([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))"
 )
 
@@ -342,6 +345,17 @@ $tree += ""
 $tree += "== флаги run/:"
 if (Test-Path "run") { $tree += (Get-ChildItem "run" -Force | ForEach-Object { $_.Name }) } else { $tree += "(пусто)" }
 $tree += ""
+$tree += "== unlock/MITM:"
+$unlockProcs = @(Get-CimInstance Win32_Process -Filter "Name like '%python%'" -ErrorAction SilentlyContinue |
+                 Where-Object { $_.CommandLine -like "*unlock.py*" } | ForEach-Object { "  pid=$($_.ProcessId) $($_.CommandLine)" })
+if ($unlockProcs.Count -gt 0) { $tree += $unlockProcs } else { $tree += "(unlock.py не запущен)" }
+if (Test-Path "log\events.log") {
+    $tree += "-- последние 20 событий стенда (log\events.log):"
+    $tree += (Get-Content "log\events.log" -Tail 20 -ErrorAction SilentlyContinue)
+} else {
+    $tree += "(log\events.log нет - стенд не писал события)"
+}
+$tree += ""
 $tree += "== git:"
 $tree += (git rev-parse --short HEAD 2>&1)
 $tree += (git log -3 --oneline 2>&1)
@@ -397,7 +411,7 @@ $readme = @(
     "advice.txt    - что делать, если колонка не получила IP",
     "probe/        - ответы самого стенда: generate_204, check_updates, sync",
     "firmware.txt  - что лежит в firmware/: размер, zip-магия, crc32, sha256",
-    "tree.txt      - структура папки, флаги run/, состояние git",
+    "tree.txt      - структура папки, флаги run/, unlock/MITM, события, состояние git",
     "config.txt    - config/ и переменные (токены замаскированы)",
     "certs.txt     - срок/издатель сертификатов",
     "logs/         - последние 5000 строк yandex/local/dns/server (замаскированы)",
