@@ -421,6 +421,7 @@ def test_events():
         st, data = call("GET", "/get_sync_info?device_id=t&platform=micro")
         ok("sync для platform=micro — 200", st == 200, (st, data[:80]))
     finally:
+        srv.shutdown()                 # иначе поток serve_forever на Windows падает по закрытому сокету
         srv.server_close()
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -482,14 +483,108 @@ def _last_event(kind):
 
 # --- 4. мелочи netinfo без сети ---
 def test_netinfo():
+    host = "0.0.0.0"                 # сокет и проба — на одном адресе: Windows видит конфликт только при точном совпадении
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.bind(("127.0.0.1", 0))
+    s.bind((host, 0))
     port = s.getsockname()[1]
-    busy_tcp, _ = netinfo.busy_ports([port])
+    busy_tcp, _ = netinfo.busy_ports([port], host=host)
     ok("busy_ports видит занятый TCP", busy_tcp == [port], busy_tcp)
     s.close()
-    busy_tcp, _ = netinfo.busy_ports([port])
+    busy_tcp, _ = netinfo.busy_ports([port], host=host)
     ok("busy_ports: свободный порт не занят", busy_tcp == [])
+
+
+# --- 4b. Windows: arp -a, инвентарь адаптеров, имена Npcap, _alive, Npcap ---
+RU_ARP = """
+Интерфейс: 192.168.1.2 --- 0xf
+  Интернет-адрес      Физический адрес      Тип
+  192.168.1.1          d4-b7-09-f2-cb-e6     динамический
+  192.168.1.8          b8-87-6e-fd-03-88     динамический
+  192.168.1.255        ff-ff-ff-ff-ff-ff     статический
+  224.0.0.251          01-00-5e-00-00-fb     статический
+
+Интерфейс: 192.168.56.1 --- 0xb
+  192.168.56.5         0a-00-27-00-00-0c     динамический
+"""
+FAKE_ADAPTERS = [
+    {"alias": "vEthernet (Default Switch)", "status": "Up", "mac": "00-15-5D-0B-B1-74", "virtual": True,
+     "guid": "{12BA2B96-3418-4EAA-AD8A-ACFFBFFC174B}", "index": 9, "desc": "Hyper-V",
+     "ip4": "172.22.176.1", "dhcp": False, "gw": "172.22.176.254"},     # есть default-маршрут -> кандидат (после физического)
+    {"alias": "Ethernet 3", "status": "Up", "mac": "2C-F0-5D-74-36-11", "virtual": False,
+     "guid": "{84026CDD-D17A-44A6-8659-CD4DF075FF72}", "index": 15, "desc": "Realtek",
+     "ip4": "192.168.1.2", "dhcp": True, "gw": "192.168.1.1"},
+    {"alias": "ZeroTier One [6ab565387a]", "status": "Not Present", "mac": "86-9D-DC-1C-C0-99", "virtual": True,
+     "guid": "{5905F9D2-4EF5-4525-B7B9-D35630DEAA3E}", "index": 10, "desc": "ZeroTier", "ip4": None,
+     "dhcp": False, "gw": None},
+]
+NPF_REALTEK = "\\Device\\NPF_{84026CDD-D17A-44A6-8659-CD4DF075FF72}"
+
+
+def test_windows():
+    """Только на Windows. Данные — синтетика (русская локаль arp, инвентарь адаптеров), сеть не трогаем;
+    Npcap — если установлен (открытие адаптера без прав администратора может не удаться — тогда skip)."""
+    rows = netinfo._arp_table(RU_ARP)
+    ok("arp -a (русская локаль): соседи без broadcast/multicast, индекс интерфейса из заголовка",
+       rows == [("192.168.1.1", GMAC, 15), ("192.168.1.8", VMAC, 15),
+                ("192.168.56.5", mitm.mac_bytes("0a:00:27:00:00:0c"), 11)], rows)
+
+    saved = dict(netinfo._INV)
+    netinfo._INV.update(at=time.time(), rows=[dict(a) for a in FAKE_ADAPTERS])
+    try:
+        ok("адаптер ищется по имени (без учёта регистра), GUID и имени Npcap",
+           netinfo._find_adapter("ethernet 3") is netinfo._find_adapter("84026CDD-D17A-44A6-8659-CD4DF075FF72")
+           is netinfo._find_adapter(NPF_REALTEK) and netinfo._find_adapter("nope") is None)
+        ok("npcap_device -> \\Device\\NPF_{GUID}", netinfo.npcap_device("Ethernet 3") == NPF_REALTEK)
+        ok("iface_info: IPv4 и MAC адаптера", netinfo.iface_info("Ethernet 3") == ("192.168.1.2", mitm.mac_bytes("2c:f0:5d:74:36:11")))
+        ok("ipv4_interfaces: физический раньше виртуального, выключенные — мимо",
+           netinfo.ipv4_interfaces() == [("Ethernet 3", "192.168.1.2"), ("vEthernet (Default Switch)", "172.22.176.1")],
+           netinfo.ipv4_interfaces())
+        ok("lan_interface: DHCP-адаптер с шлюзом", netinfo.lan_interface() == ("Ethernet 3", "192.168.1.2", "192.168.1.1"),
+           netinfo.lan_interface())
+        ok("lan_interface(--interface): шлюз из маршрута", netinfo.lan_interface("vEthernet (Default Switch)")
+           == ("vEthernet (Default Switch)", "172.22.176.1", "172.22.176.254"))
+        try:
+            netinfo.lan_interface("Wi-Fi")
+            ok("lan_interface(--interface) без адреса -> NetworkError", False)
+        except netinfo.NetworkError:
+            ok("lan_interface(--interface) без адреса -> NetworkError", True)
+    finally:
+        netinfo._INV.update(saved)
+
+    # Windows: слушатель на 0.0.0.0 не мешает биндить конкретный адрес (его и слушает стенд) —
+    # а на POSIX конфликтовал бы; проба busy_ports обязана об этом молчать
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("0.0.0.0", 0))
+    s.listen(1)
+    port = s.getsockname()[1]
+    ok("busy_ports: слушатель 0.0.0.0 не считается занятым для конкретного адреса",
+       netinfo.busy_ports([port], host="127.0.0.1") == ([], []))
+    ok("busy_ports: тот же адрес — занят", netinfo.busy_ports([port], host="0.0.0.0")[0] == [port])
+    s.close()
+
+    import subprocess
+    import unlock
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    child.wait()                      # pid не переиспользуется, пока открыт хендл Popen
+    ok("_alive: текущий процесс жив", unlock._alive(os.getpid()))
+    ok("_alive: завершившийся процесс мёртв (os.kill(pid, 0) на Windows его бы убил)", not unlock._alive(child.pid))
+    ok("подсказки: .ps1 вместо .sh", unlock.sh("stop.sh") == ".\\stop.ps1"
+       and unlock.install_cmd("cucumber") == ".\\install-firmware.ps1 -Platform cucumber")
+
+    try:
+        devs = mitm.pcap_devices()
+    except OSError as e:
+        devs = None
+        print(f"skip Npcap: {str(e)[:90]}")
+    if devs:
+        ok("Npcap: wpcap.dll загружается, адаптеры перечислены", all(d[0].startswith("\\Device\\NPF_") for d in devs),
+           [d[0] for d in devs][:3])
+        try:
+            ifname, _, _ = netinfo.lan_interface()
+            mitm.PcapBackend(ifname).close()
+            ok("Npcap: PcapBackend открывается на LAN-адаптере", True, ifname)
+        except OSError as e:
+            print(f"skip Npcap open: {str(e)[:90]}")
 
 
 # --- 3. IPv6: NDP-подмена + перехват DNS (колонка уходит по IPv6 мимо IPv4-MITM) ---
@@ -784,6 +879,8 @@ def main():
     test_unlock_events()
     test_client_hello()
     test_netinfo()
+    if sys.platform == "win32":
+        test_windows()
     print("\nИТОГО:", "ВСЁ ЗЕЛЁНОЕ" if not FAILS else "ПАДЕНИЯ: " + ", ".join(FAILS))
     return 0 if not FAILS else 1
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-mitm.py — подмена DNS для колонки без правки роутера (macOS / Linux).
+mitm.py — подмена DNS для колонки без правки роутера (Windows / macOS / Linux).
 
 Односторонняя ARP-подмена: колонке говорят «шлюз = MAC этой машины», и весь её
 исходящий трафик идёт через нас. DNS-запросы за имена стенда (quasar.yandex.net, …)
@@ -8,14 +8,16 @@ mitm.py — подмена DNS для колонки без правки роу�
 Кэш шлюза не трогается, ответы из интернета идут колонке напрямую — без ip_forwarding,
 NAT и изменений в системе. После остановки кэш колонки восстанавливается сам.
 
-    sudo python3 scripts/mitm.py --selftest [--interface en0]   # проверить L2, никого не подменяя
+    sudo python3 scripts/mitm.py --selftest [--interface en0]      # macOS/Linux: проверить L2, никого не подменяя
+    python scripts\\mitm.py --selftest [--interface "Ethernet"]    # Windows: нужен Npcap (обычно — от администратора)
 
-Класс Mitm импортирует scripts/unlock.py; side-effects только у --selftest.
+L2-бэкенды: macOS — /dev/bpfN, Linux — AF_PACKET, Windows — Npcap (wpcap.dll через ctypes,
+сторонних Python-пакетов не нужно). Класс Mitm импортирует scripts/unlock.py; side-effects только у --selftest.
 """
 
 try:
     import fcntl
-except ImportError:        # Windows: mitm там не работает, но unlock.py должен импортироваться
+except ImportError:        # Windows: BPF нет, но unlock.py должен импортироваться
     fcntl = None
 import os
 import select
@@ -24,6 +26,8 @@ import struct
 import sys
 import threading
 import time
+if sys.platform == "win32":
+    import ctypes
 
 ETH_P_IP, ETH_P_ARP, ETH_P_IPV6 = 0x0800, 0x0806, 0x86DD
 ARP_REQUEST, ARP_REPLY = 1, 2
@@ -33,6 +37,7 @@ ND_NS, ND_NA = 135, 136                 # Neighbor Solicitation / Advertisement
 NTP_PORT = 123
 NTP_UNIX_OFFSET = 2208988800            # секунды между 1900 (эпоха NTP) и 1970
 BROADCAST = b"\xff" * 6
+UNLOCK_CMD = ".\\unlock.ps1" if sys.platform == "win32" else "sudo ./unlock.sh"
 
 
 # --- MAC / IP ---
@@ -367,12 +372,172 @@ class AfPacketBackend:
         self.s.close()
 
 
+# --- Windows: Npcap (wpcap.dll) через ctypes. Раскладки — <pcap/pcap.h> в ABI WinPcap:
+# pcap_pkthdr = timeval{long, long} + caplen + len, где long 32-битный и на x64 (итого 16 байт) ---
+if sys.platform == "win32":
+    class _Sockaddr(ctypes.Structure):
+        # data объявлена как байты, а не c_char: ctypes отдаёт c_char-массив обрезанным по первому NUL
+        _fields_ = [("family", ctypes.c_ushort), ("data", ctypes.c_ubyte * 14)]
+
+    class _PcapAddr(ctypes.Structure):
+        pass
+    _PcapAddr._fields_ = [("next", ctypes.POINTER(_PcapAddr))] + \
+        [(n, ctypes.POINTER(_Sockaddr)) for n in ("addr", "netmask", "broadaddr", "dstaddr")]
+
+    class _PcapIf(ctypes.Structure):
+        pass
+    _PcapIf._fields_ = [("next", ctypes.POINTER(_PcapIf)), ("name", ctypes.c_char_p),
+                        ("description", ctypes.c_char_p), ("addresses", ctypes.POINTER(_PcapAddr)),
+                        ("flags", ctypes.c_uint)]
+
+    class _PcapPkthdr(ctypes.Structure):
+        _fields_ = [("tv_sec", ctypes.c_long), ("tv_usec", ctypes.c_long),
+                    ("caplen", ctypes.c_uint), ("len", ctypes.c_uint)]
+
+    _PCAP = None
+
+    def pcap_lib():
+        """wpcap.dll: Npcap (в System32\\Npcap — при установке с «WinPcap API-compatible Mode» папка в PATH)
+        или старый WinPcap. OSError с подсказкой, если библиотеки нет."""
+        global _PCAP
+        if _PCAP is not None:
+            return _PCAP
+        tried = []
+        for path in ("wpcap.dll", os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "Npcap", "wpcap.dll")):
+            try:
+                _PCAP = ctypes.WinDLL(path)
+                break
+            except OSError as e:
+                tried.append(f"{path}: {e}")
+        if _PCAP is None:
+            hint = " (Npcap нужен той же разрядности, что и Python)" if any("193" in t for t in tried) else ""
+            raise OSError("не нашёл wpcap.dll — поставь Npcap (https://npcap.com/), при установке оставь "
+                          "«WinPcap API-compatible Mode»" + hint + ". " + "; ".join(tried))
+        P, S, I = ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int
+        for name, (args, res) in {
+            "pcap_lib_version": ([], S), "pcap_geterr": ([P], S),
+            "pcap_findalldevs": ([ctypes.POINTER(ctypes.POINTER(_PcapIf)), S], I),
+            "pcap_freealldevs": ([ctypes.POINTER(_PcapIf)], None),
+            "pcap_create": ([S, S], P), "pcap_set_snaplen": ([P, I], I), "pcap_set_promisc": ([P, I], I),
+            "pcap_set_timeout": ([P, I], I), "pcap_set_immediate_mode": ([P, I], I), "pcap_activate": ([P], I),
+            "pcap_open_live": ([S, I, I, I, S], P), "pcap_setmintocopy": ([P, I], I),
+            "pcap_close": ([P], None), "pcap_datalink": ([P], I),
+            "pcap_next_ex": ([P, ctypes.POINTER(ctypes.POINTER(_PcapPkthdr)), ctypes.POINTER(P)], I),
+            "pcap_sendpacket": ([P, S, I], I),
+        }.items():
+            if hasattr(_PCAP, name):             # в старом WinPcap нет pcap_create — останется open_live
+                fn = getattr(_PCAP, name)
+                fn.argtypes, fn.restype = args, res
+        return _PCAP
+
+    def pcap_devices():
+        """[(имя, описание)] адаптеров, как их видит Npcap, — для подсказок в ошибках."""
+        lib = pcap_lib()
+        head, err, out = ctypes.POINTER(_PcapIf)(), ctypes.create_string_buffer(256), []
+        if hasattr(lib, "pcap_findalldevs") and lib.pcap_findalldevs(ctypes.byref(head), err) == 0:
+            cur = head
+            while cur:
+                d = cur.contents
+                out.append(((d.name or b"").decode("utf-8", "replace"),
+                            (d.description or b"").decode("utf-8", "replace")))
+                cur = d.next
+            lib.pcap_freealldevs(head)
+        return out
+
+    def _pcap_open(lib, dev):
+        """Дескриптор pcap на адаптере в immediate mode: кадр доставляется сразу, а не пачкой по таймауту
+        (без этого pcap_open_live держит кадры ~30 мс). Путь libpcap — pcap_create + set_immediate_mode;
+        для старого WinPcap без него — open_live + setmintocopy."""
+        err = ctypes.create_string_buffer(256)
+        name = dev.encode()
+        if hasattr(lib, "pcap_create"):
+            p = lib.pcap_create(name, err)
+            if not p:
+                raise OSError(err.value.decode("utf-8", "replace") or "pcap_create")
+            lib.pcap_set_snaplen(p, 65535)
+            lib.pcap_set_promisc(p, 0)
+            lib.pcap_set_timeout(p, 50)
+            lib.pcap_set_immediate_mode(p, 1)
+            if lib.pcap_activate(p) < 0:         # 0 = ок, >0 = предупреждение, <0 = ошибка
+                why = lib.pcap_geterr(p)
+                lib.pcap_close(p)
+                raise OSError(why.decode("utf-8", "replace") or "pcap_activate")
+            return p
+        p = lib.pcap_open_live(name, 65535, 0, 50, err)
+        if not p:
+            raise OSError(err.value.decode("utf-8", "replace") or "pcap_open_live")
+        if hasattr(lib, "pcap_setmintocopy"):
+            lib.pcap_setmintocopy(p, 1)
+        return p
+
+    class PcapBackend:
+        """Windows: Npcap на адаптере. Wi-Fi здесь тоже выглядит как Ethernet (DLT_EN10MB).
+
+        see_sent игнорируется: Npcap всегда видит и наши исходящие кадры — Mitm отсеивает их по MAC отправителя.
+        Все вызовы pcap под одним локом: send идёт из двух потоков (подмена и перекладка), а close не должен
+        застать pcap_next_ex посреди чтения.
+        """
+
+        def __init__(self, ifname, see_sent=False):
+            import netinfo
+            self.ifname = ifname
+            dev = ifname if ifname.lower().startswith("\\device\\npf_") else netinfo.npcap_device(ifname)
+            self.lib = pcap_lib()
+            self.p = _pcap_open(self.lib, dev)
+            try:
+                dlt = self.lib.pcap_datalink(self.p)
+                if dlt != DLT_EN10MB:
+                    raise OSError(f"{ifname}: DLT {dlt}, ожидался Ethernet (DLT 1)")
+            except Exception:
+                self.lib.pcap_close(self.p)
+                self.p = None
+                raise
+            self._lock = threading.Lock()
+
+        def recv(self, timeout):
+            """Кадр Ethernet или None по таймауту. pcap_next_ex ждёт не дольше 50 мс — крутим до дедлайна."""
+            deadline = time.monotonic() + timeout
+            while True:
+                with self._lock:
+                    if not self.p:
+                        return None
+                    hdr, data = ctypes.POINTER(_PcapPkthdr)(), ctypes.c_void_p()
+                    rc = self.lib.pcap_next_ex(self.p, ctypes.byref(hdr), ctypes.byref(data))
+                    if rc == 1:                                   # 0 = таймаут, <0 = ошибка (или EOF для файла)
+                        return ctypes.string_at(data, hdr.contents.caplen)
+                    if rc < 0:
+                        raise OSError(self.lib.pcap_geterr(self.p).decode("utf-8", "replace") or f"pcap_next_ex {rc}")
+                if time.monotonic() >= deadline:
+                    return None
+
+        def send(self, frame):
+            with self._lock:
+                if not self.p:
+                    raise OSError("L2 закрыт")
+                if self.lib.pcap_sendpacket(self.p, frame, len(frame)) != 0:
+                    raise OSError(self.lib.pcap_geterr(self.p).decode("utf-8", "replace") or "pcap_sendpacket")
+
+        def close(self):
+            with self._lock:
+                if self.p:
+                    self.lib.pcap_close(self.p)
+                    self.p = None
+
+
 def open_backend(ifname, see_sent=False):
     if sys.platform == "darwin":
         return BpfBackend(ifname, see_sent)
     if sys.platform.startswith("linux"):
         return AfPacketBackend(ifname, see_sent)
-    raise OSError("авто-MITM — только macOS и Linux; на Windows поставь DNS на роутере вручную (см. README)")
+    if sys.platform == "win32":
+        import netinfo
+        try:
+            return PcapBackend(ifname, see_sent)
+        except OSError as e:
+            hint = "" if netinfo.is_admin() else " (без прав администратора Npcap обычно не открывает адаптер — запусти " \
+                                                  f"{UNLOCK_CMD})"
+            raise OSError(f"не смог открыть L2 ({ifname}): {e}{hint}")
+    raise OSError("авто-MITM — только Windows (Npcap), macOS и Linux")
 
 
 class Mitm:
@@ -660,20 +825,22 @@ class Mitm:
 
 # --- selftest ---
 def selftest(ifname):
-    """Проверка L2 без подмены: открыть BPF/AF_PACKET, прочитать кадры, отправить
+    """Проверка L2 без подмены: открыть BPF/AF_PACKET/Npcap, прочитать кадры, отправить
     gratuitous ARP о себе (безвреден — все и так знают наш MAC) и увидеть его на проводе."""
     import netinfo
-    if os.geteuid() != 0:
-        print("[!] нужен root: sudo python3 scripts/mitm.py --selftest")
-        return 1
+    if not netinfo.is_admin():
+        if sys.platform != "win32":
+            print("[!] нужен root: sudo python3 scripts/mitm.py --selftest")
+            return 1
+        print("[*] без прав администратора: Npcap по умолчанию пускает на L2 только админов — если не откроется, запусти от админа")
     ip, mac = netinfo.iface_info(ifname)
     if not ip or not mac:
         print(f"[!] у {ifname} нет IPv4/MAC — интерфейс выключен?")
         return 1
     try:
         backend = open_backend(ifname, see_sent=True)
-    except OSError as e:
-        print(f"[!] не смог открыть L2 на {ifname}: {e}")
+    except (OSError, netinfo.NetworkError) as e:
+        print(f"[!] {e}")
         return 1
     print(f"[*] {ifname}: {ip} / {mac_str(mac)} — {type(backend).__name__} открыт (чтение+запись)")
     frame = eth(BROADCAST, mac, ETH_P_ARP, arp(ARP_REQUEST, mac, ip_bytes(ip), b"\0" * 6, ip_bytes(ip)))
@@ -703,11 +870,11 @@ def selftest(ifname):
     names = {ETH_P_IP: "IP", ETH_P_ARP: "ARP", 0x86DD: "IPv6"}
     print(f"[*] прочитано кадров: {seen}" + "".join(f", {names.get(k, hex(k))}: {v}" for k, v in sorted(kinds.items())))
     if seen_own:
-        print("[OK] L2 работает: свой кадр виден на проводе (чтение и запись). Можно: sudo ./unlock.sh")
+        print(f"[OK] L2 работает: свой кадр виден на проводе (чтение и запись). Можно: {UNLOCK_CMD}")
         return 0
     if seen:
         print("[OK] чтение работает, запись прошла без ошибки (свой кадр эфир не вернул — так бывает).")
-        print("     Можно: sudo ./unlock.sh")
+        print(f"     Можно: {UNLOCK_CMD}")
         return 0
     print("[!] за 5 с не прочитано ни одного кадра — интерфейс не активен или L2 недоступен")
     return 1

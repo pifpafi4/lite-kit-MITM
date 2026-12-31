@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""
+r"""
 unlock.py — разблокировка колонки в один клик: прошивка, стенд, MITM, ожидание root.
 
 Делает то, что README разводит на ручные шаги: подбирает прошивку, поднимает
@@ -8,7 +8,8 @@ unlock.py — разблокировка колонки в один клик: п
 ждёт `:5555`. Остаётся ручным только физическое: перезагрузка/сброс колонки.
 
     sudo ./unlock.sh                 # полный цикл (macOS/Linux)
-    ./unlock.sh --dry-run            # показать план и выйти, root не нужен
+    .\unlock.ps1                     # полный цикл (Windows: сам попросит UAC, нужен Npcap)
+    ./unlock.sh --dry-run            # показать план и выйти, права не нужны
     sudo python3 scripts/unlock.py -p yandexmicro
     sudo python3 scripts/unlock.py --no-mitm   # режим «DNS на роутере руками»
 """
@@ -28,6 +29,7 @@ sys.path.insert(0, os.path.join(BASE, "scripts"))
 import netinfo
 import mitm
 
+WIN = sys.platform == "win32"
 EVENT_LOG = os.path.join(BASE, "log", "events.log")
 RUN_DIR = os.path.join(BASE, "run")
 SERVER_PID = os.path.join(RUN_DIR, "server.pid")
@@ -47,6 +49,26 @@ FALLBACK_IPS = ("213.180.193.230",)
 
 def say(msg):
     print(msg, flush=True)
+
+
+def sh(name):
+    """Как пользователю набрать скрипт: на Windows у каждого .sh есть парный .ps1."""
+    return ".\\" + name[:-3] + ".ps1" if WIN else "./" + name
+
+
+def install_cmd(platform):
+    """Установка прошивки для подсказок (сам вызов — в ensure_firmware)."""
+    return f".\\install-firmware.ps1 -Platform {platform}" if WIN else f"./install-firmware.sh -p {platform}"
+
+
+def adb_exe():
+    """adb: из PATH или tools\\adb.exe (как check.ps1); None — нет."""
+    exe = (shutil.which("adb.exe") or shutil.which("adb")) if WIN else shutil.which("adb")
+    if not exe and WIN:
+        exe = os.path.join(BASE, "tools", "adb.exe")
+        if not os.path.exists(exe):
+            exe = None
+    return exe
 
 
 def ask(prompt, default=True, yes=False):
@@ -75,12 +97,15 @@ def dns_port():
 def preflight(args, net):
     problems, warnings = [], []
     mitm_on = not args.no_mitm and not args.dry_run
-    if mitm_on and sys.platform not in ("darwin", "linux"):
-        warnings.append("авто-MITM — только macOS/Linux; включаю --no-mitm (DNS на роутере руками)")
+    if mitm_on and sys.platform not in ("darwin", "linux", "win32"):
+        warnings.append("авто-MITM — только Windows/macOS/Linux; включаю --no-mitm (DNS на роутере руками)")
         args.no_mitm, mitm_on = True, False
     privileged = any(p < 1024 for p in (http_port(), https_port(), dns_port()))
-    if not args.dry_run and os.geteuid() != 0 and (mitm_on or privileged):
-        problems.append("нужен root: sudo ./unlock.sh (MITM шлёт сырые кадры, порты <1024 привилегированные)")
+    # Windows: порты <1024 не привилегированные, но raw-кадры (Npcap) и правила firewall — только админ
+    if not args.dry_run and not netinfo.is_admin() and (mitm_on or privileged or WIN):
+        problems.append("нужны права администратора: .\\unlock.ps1 сам попросит UAC (raw-кадры через Npcap, "
+                        "правила firewall)" if WIN else
+                        "нужен root: sudo ./unlock.sh (MITM шлёт сырые кадры, порты <1024 привилегированные)")
     # свой прошлый стенд — не «занятый порт»: глушим (в dry-run только сообщаем); протухший pid — убираем
     if os.path.exists(SERVER_PID):
         if not _pidfile_alive():
@@ -93,12 +118,13 @@ def preflight(args, net):
     # DNS-клиенту VPN (Tailscale/fake-IP держат 53 на других адресах)
     busy_tcp, busy_udp = netinfo.busy_ports([http_port(), https_port()], udp=(dns_port(),), host=net["our_ip"])
     if busy_tcp or busy_udp:
-        problems.append(f"порты заняты: TCP {busy_tcp} UDP {busy_udp} — ./stop.sh, "
-                        "или освободи (Linux: systemd-resolved/avahi держат 53)")
-    if not shutil.which("adb"):
-        warnings.append("adb не в PATH — ADB проверю по порту :5555, но shell не покажу "
-                        "(brew install android-platform-tools)")
-    if not shutil.which("curl"):
+        holder = ("Windows: порт 53 часто держит служба «Общий доступ к подключению Интернета» (ICS)" if WIN
+                  else "Linux: systemd-resolved/avahi держат 53")
+        problems.append(f"порты заняты: TCP {busy_tcp} UDP {busy_udp} — {sh('stop.sh')}, или освободи ({holder})")
+    if not adb_exe():
+        hint = "положи adb.exe в tools\\ или добавь platform-tools в PATH" if WIN else "brew install android-platform-tools"
+        warnings.append(f"adb не найден — ADB проверю по порту :5555, но shell не покажу ({hint})")
+    if not WIN and not shutil.which("curl"):        # Windows: прошивку качает install-firmware.ps1 (Invoke-WebRequest)
         problems.append("нужен curl для скачивания прошивки")
     return problems, warnings
 
@@ -189,7 +215,7 @@ def find_speaker(net, known, args, timeout=300):
             last_sweep = time.time()
             netinfo.ping_sweep(net["our_ip"])
         time.sleep(2)
-    raise netinfo.NetworkError("колонку не нашёл за 5 минут — она в этой сети? (см. diag.sh)")
+    raise netinfo.NetworkError(f"колонку не нашёл за 5 минут — она в этой сети? (см. {sh('diag.sh')})")
 
 
 # --- прошивка ---
@@ -220,6 +246,21 @@ def firmware_ready(platform, version=None):
 
 
 def _alive(pid):
+    """Жив ли процесс. На Windows os.kill(pid, 0) УБИВАЕТ процесс (любой сигнал, кроме CTRL_*,
+    там это TerminateProcess) — поэтому OpenProcess + код выхода."""
+    if WIN:
+        import ctypes
+        k = ctypes.windll.kernel32
+        k.OpenProcess.restype = ctypes.c_void_p
+        k.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        h = k.OpenProcess(0x1000, False, pid)             # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            return not k.GetExitCodeProcess(h, ctypes.byref(code)) or code.value == 259   # STILL_ACTIVE
+        finally:
+            k.CloseHandle(h)
     try:
         os.kill(pid, 0)
         return True
@@ -238,13 +279,13 @@ def _as_calling_user():
     """Префикс команды, чтобы под sudo выполниться от того, кто вызвал (SUDO_USER): иначе прошивка
     станет root-владельцем и без sudo её потом не перезаписать. (префикс, запуск от пользователя?)"""
     user = os.environ.get("SUDO_USER")
-    if os.geteuid() == 0 and user:
+    if not WIN and os.geteuid() == 0 and user:
         return ["sudo", "-u", user, "env", f"PATH={os.environ.get('PATH', '/usr/bin:/bin')}"], True
     return [], False
 
 
 def ensure_firmware(args):
-    """Прошивка на диске или установка через install-firmware.sh. Возвращает (platform, version)."""
+    """Прошивка на диске или установка через install-firmware.sh/.ps1. Возвращает (platform, version)."""
     if args.no_firmware:
         say("[*] прошивка: --no-firmware — только ADB, без даунгрейда")
         return None
@@ -254,16 +295,21 @@ def ensure_firmware(args):
     if ready:
         say(f"[+] прошивка на месте: {ready}")
         return platform, version
-    say(f"[*] прошивки {platform} нет в firmware/ — ставлю через install-firmware.sh ({version or 'меню'})…")
+    say(f"[*] прошивки {platform} нет в firmware/ — ставлю через {sh('install-firmware.sh')} ({version or 'меню'})…")
+    if WIN:
+        installer = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                     os.path.join(BASE, "install-firmware.ps1"), "-Platform", platform] + \
+                    (["-Version", version] if version else [])
+    else:
+        installer = ["bash", os.path.join(BASE, "install-firmware.sh"), "-p", platform] + \
+                    (["-v", version] if version else [])
     prefix, dropped = _as_calling_user()
-    r = subprocess.run(prefix + ["bash", os.path.join(BASE, "install-firmware.sh"), "-p", platform]
-                       + (["-v", version] if version else []))
+    r = subprocess.run(prefix + installer)
     if r.returncode != 0 and dropped:
         # не вышло от пользователя (нет sudo -u / прав на запись) — обычный путь
-        r = subprocess.run(["bash", os.path.join(BASE, "install-firmware.sh"), "-p", platform]
-                           + (["-v", version] if version else []))
+        r = subprocess.run(installer)
     if r.returncode != 0 or not firmware_ready(platform, version):
-        raise RuntimeError("прошивка не скачалась — запусти ./install-firmware.sh вручную и повтори")
+        raise RuntimeError(f"прошивка не скачалась — запусти {install_cmd(platform)} вручную и повтори")
     return platform, version
 
 
@@ -287,6 +333,7 @@ def stop_server(stand=None):
                     stand.kill()
                     stand.wait(2)
             else:
+                # Windows: SIGTERM здесь это TerminateProcess — «мягкого» пути нет, как и в stop.ps1
                 os.kill(pid, signal.SIGTERM)
                 for _ in range(20):           # даём закрыть сокеты и дописать лог
                     if not _alive(pid):
@@ -303,12 +350,27 @@ def stop_server(stand=None):
         pass
 
 
-def _alive(pid):
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
+def firewall_rules():
+    """Windows: разрешить входящие на порты стенда — те же два правила, что start.ps1
+    (имена совпадают, так что правила не плодятся). Без них колонка до стенда не достучится."""
+    if WIN:
+        ports = f"{dns_port()},{http_port()},{https_port()}"
+        for proto, rule, name in (("TCP", ports, "lite-kit"), ("UDP", str(dns_port()), "lite-kit dns")):
+            subprocess.run(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={name}"],
+                           capture_output=True)
+            subprocess.run(["netsh", "advfirewall", "firewall", "add", "rule", f"name={name}", "dir=in",
+                            "action=allow", f"protocol={proto}", f"localport={rule}", "profile=any"],
+                           capture_output=True)
+
+
+def keep_awake():
+    """Windows: не давать системе уснуть, пока идёт прошивка (macOS это делает caffeinate в unlock.sh)."""
+    if WIN:
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetThreadExecutionState(0x80000001)    # ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+        except Exception:
+            pass
 
 
 def start_stand(net):
@@ -322,10 +384,13 @@ def start_stand(net):
     # стенд слушает ТОЛЬКО LAN-адрес: 0.0.0.0:53 сталкивается с DNS-клиентом VPN (fake-IP/Tailscale)
     # и «убивает» сеть на самой машине
     env = dict(os.environ, LOCAL_IP=net["our_ip"], BIND_IP=net["our_ip"], PYTHONUNBUFFERED="1")
+    firewall_rules()
     logf = open(os.path.join(BASE, "log", "server.log"), "ab")
     proc = subprocess.Popen(
         [sys.executable, os.path.join(BASE, "scripts", "equasar_server.py"), "--dns"],
-        cwd=BASE, env=env, stdout=logf, stderr=subprocess.STDOUT)
+        cwd=BASE, env=env, stdout=logf, stderr=subprocess.STDOUT,
+        # Windows: отдельная группа — Ctrl+C в консоли достаётся только unlock, стенд он снимает сам (cleanup)
+        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if WIN else 0)
     with open(SERVER_PID, "w") as f:
         f.write(str(proc.pid))
     http, https, me = http_port(), https_port(), net["our_ip"]
@@ -422,10 +487,11 @@ def watch_events(state):
 
 # --- ADB ---
 def adb(args_, timeout=8):
-    if not shutil.which("adb"):
+    exe = adb_exe()
+    if not exe:
         return None
     try:
-        return subprocess.run(["adb", *args_], capture_output=True, text=True, timeout=timeout)
+        return subprocess.run([exe, *args_], capture_output=True, text=True, errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired:
         return None
 
@@ -477,7 +543,7 @@ def cleanup(m, stand):
         try:
             stop_server(stand)                    # печатает «стенд (pid) остановлен»
         except Exception as e:
-            say(f"[!] не смог остановить стенд: {e!r} — ./stop.sh")
+            say(f"[!] не смог остановить стенд: {e!r} — {sh('stop.sh')}")
             try:
                 stand.kill()
             except Exception:
@@ -530,8 +596,7 @@ def watch(state, m, stand, args):
             if args.no_firmware:
                 say(f"[i] колонка представилась как {plat}; --no-firmware — прошивку не докачиваю")
             elif plat in state.setdefault("failed", set()):
-                say(f"[!] для {plat} прошивку уже не вышло скачать — поставь вручную: "
-                    f"./install-firmware.sh -p {plat}")
+                say(f"[!] для {plat} прошивку уже не вышло скачать — поставь вручную: {install_cmd(plat)}")
             else:
                 say(f"[*] колонке нужна прошивка для {plat} — докачиваю…")
                 try:
@@ -611,17 +676,18 @@ class NoMitm:
 
 
 def main():
-    p = argparse.ArgumentParser(description="Разблокировка Яндекс Станции в один клик (macOS/Linux)")
+    p = argparse.ArgumentParser(description="Разблокировка Яндекс Станции в один клик (Windows / macOS / Linux)")
     p.add_argument("-p", "--platform", help="платформа прошивки (yandexmicro/yandexmini/…)")
     p.add_argument("-v", "--version", help="версия прошивки (иначе последняя проверенная)")
-    p.add_argument("--interface", help="сетевой интерфейс (по умолчанию — авто, в обход VPN)")
+    p.add_argument("--interface", help="сетевой интерфейс (по умолчанию — авто, в обход VPN; "
+                                       "на Windows — имя адаптера, например \"Ethernet\" или \"Wi-Fi\")")
     p.add_argument("--gateway", help="IP шлюза, если автоопределение не сработало")
     p.add_argument("--ip", help="IP колонки, если не находится по MAC b8:87:6e")
     p.add_argument("--mac", help="MAC колонки (вместо автоопределения)")
     p.add_argument("--no-firmware", action="store_true", help="не предлагать прошивку: только включить ADB")
     p.add_argument("--no-mitm", action="store_true",
                    help="без ARP-MITM: стенд + инструкция «DNS на роутере» (как раньше)")
-    p.add_argument("--dry-run", action="store_true", help="показать план и выйти (root не нужен)")
+    p.add_argument("--dry-run", action="store_true", help="показать план и выйти (права не нужны)")
     p.add_argument("--yes", action="store_true", help="не задавать вопросов")
     args = p.parse_args()
 
@@ -686,6 +752,7 @@ def main():
     state = {"events_pos": os.path.getsize(EVENT_LOG) if os.path.exists(EVENT_LOG) else 0,
              "platform": fw[0] if fw else None}
     code = 0
+    keep_awake()
     try:
         stand = start_stand(net)
         if args.no_mitm:
@@ -721,4 +788,6 @@ def main():
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    if WIN:      # SIGTERM на Windows не приходит; Ctrl+Break — его аналог, снимать подмену надо и тут
+        signal.signal(signal.SIGBREAK, lambda *_: sys.exit(1))
     sys.exit(main())
